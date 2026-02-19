@@ -1,0 +1,25 @@
+[package]
+name = "pico"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+hal    = { path = "../hal" }
+kernel = { path = "../kernel" }
+cortex-m     = { version = "0.7", features = ["critical-section-single-core"] }
+cortex-m-rt  = "0.7"
+panic-halt   = "0.2"
+rp2040-hal   = { version = "0.10", features = ["rt", "critical-section-impl"] }
+fugit        = "0.3"
+
+[[bin]]
+name = "pico-agent"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+debug = false

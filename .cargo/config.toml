@@ -1,0 +1,10 @@
+[target.thumbv6m-none-eabi]
+runner = "probe-rs run --chip RP2040"
+rustflags = [
+    "-C", "link-arg=--nmagic",
+    "-C", "link-arg=-Tlink.x",
+]
+
+[alias]
+pico = "build --package pico --release --target thumbv6m-none-eabi"
+sim  = "run --package mac"

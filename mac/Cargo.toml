@@ -1,0 +1,9 @@
+[package]
+name = "mac"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+hal    = { path = "../hal" }
+kernel = { path = "../kernel" }
+serde-json-core = { version = "0.5" }
