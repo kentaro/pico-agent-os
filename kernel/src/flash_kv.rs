@@ -128,12 +128,12 @@ impl<F: FlashOps> FlashKv<F> {
 
         // Build the full record in a 256-byte page buffer (RP2040 requires
         // page-aligned writes, so we pad with 0xFF and write one full page).
-        let page_base = (self.write_head / F::PAGE_SIZE) * F::PAGE_SIZE;
-        let within_page = self.write_head % F::PAGE_SIZE;
+        let _page_base = (self.write_head / F::PAGE_SIZE) * F::PAGE_SIZE;
+        let _within_page = self.write_head % F::PAGE_SIZE;
 
         // We may span two pages if the record straddles a page boundary.
         // For simplicity, write each affected page separately.
-        let mut remaining_offset = 0usize;
+        let _remaining_offset = 0usize;
         let mut flash_offset = self.write_head;
 
         // Assemble full record bytes

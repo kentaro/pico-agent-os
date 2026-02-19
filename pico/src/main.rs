@@ -1,19 +1,16 @@
 //! RP2040 firmware entry point.
 //!
-//! Implements the HAL traits for the Raspberry Pi Pico board and launches
-//! the agent kernel.
+//! HAL implementation for Raspberry Pi Pico and agent kernel launcher.
 //!
 //! ## Wiring
 //! - GPIO 25 (onboard LED): LED tool (id=1)
-//! - GPIO 26 (ADC0): temperature sensor (id=0) — connect NTC thermistor
-//! - UART0 (TX=GPIO 0, RX=GPIO 1): JSON protocol
+//! - UART0 TX=GPIO 0, RX=GPIO 1 @ 115200 baud: JSON protocol
 #![no_std]
 #![no_main]
 
 use cortex_m_rt::entry;
-use hal::{
-    Delay, FlashOps, Hal, InputPin, Instant as HalInstant, OutputPin, UartRead, UartWrite,
-};
+use embedded_hal::digital::v2::{InputPin as EhInputPin, OutputPin as EhOutputPin};
+use hal::{Delay, FlashOps, Hal, InputPin, Instant as HalInstant, OutputPin, UartRead, UartWrite};
 use kernel::{
     flash_kv::FlashKv,
     observation::{Action, Command, Observation, Value},
@@ -24,31 +21,36 @@ use kernel::{
 use panic_halt as _;
 use rp2040_hal::{
     self as rp_hal,
-    clocks::ClockSource,
     gpio::{FunctionSio, PullDown, SioOutput},
     pac,
     uart::{DataBits, StopBits, UartConfig},
     Clock,
 };
 
-// ── RP2040 HAL ───────────────────────────────────────────────────────────────
+// ── GPIO pin type alias ────────────────────────────────────────────────────
 
-type LedPin = rp_hal::gpio::Pin<rp_hal::gpio::bank0::Gpio25, FunctionSio<SioOutput>, PullDown>;
+type LedPin =
+    rp_hal::gpio::Pin<rp_hal::gpio::bank0::Gpio25, FunctionSio<SioOutput>, PullDown>;
 
-pub struct PicoPin {
-    pin: LedPin,
-}
+pub struct PicoPin(LedPin);
 
 impl OutputPin for PicoPin {
-    fn set_high(&mut self) { self.pin.set_high(); }
-    fn set_low(&mut self)  { self.pin.set_low(); }
+    fn set_high(&mut self) {
+        let _ = EhOutputPin::set_high(&mut self.0);
+    }
+    fn set_low(&mut self) {
+        let _ = EhOutputPin::set_low(&mut self.0);
+    }
 }
 
 impl InputPin for PicoPin {
-    fn is_high(&self) -> bool { self.pin.is_high() }
+    fn is_high(&self) -> bool {
+        EhInputPin::is_high(&self.0).unwrap_or(false)
+    }
 }
 
-// UART type alias
+// ── UART ──────────────────────────────────────────────────────────────────
+
 type PicoUartPeripheral = rp_hal::uart::UartPeripheral<
     rp_hal::uart::Enabled,
     pac::UART0,
@@ -73,33 +75,36 @@ impl UartRead for PicoUart {
     }
 }
 
-pub struct PicoTimer {
-    timer: rp_hal::Timer,
-}
+// ── Timer ─────────────────────────────────────────────────────────────────
+
+pub struct PicoTimer(rp_hal::Timer);
 
 impl Delay for PicoTimer {
     fn delay_ms(&mut self, ms: u32) {
-        cortex_m::asm::delay(ms * 125_000); // ~1ms at 125MHz
+        let end = self.0.get_counter().ticks() + (ms as u64) * 1000;
+        while self.0.get_counter().ticks() < end {
+            cortex_m::asm::nop();
+        }
     }
 }
 
 impl HalInstant for PicoTimer {
     fn now_us(&self) -> u64 {
-        self.timer.get_counter().ticks()
+        self.0.get_counter().ticks()
     }
 }
 
-/// Flash ops backed by RP2040 ROM functions.
-/// KV region starts at offset 0x1F0000 (last 64KB of 2MB flash).
-pub struct PicoFlash;
+// ── Flash ─────────────────────────────────────────────────────────────────
 
-const KV_BASE: u32 = 0x001F_0000; // offset from flash start (for ROM calls)
+/// KV region starts at flash offset 0x1F_0000 (last 64KB of 2MB).
+const KV_BASE: u32 = 0x001F_0000;
+
+pub struct PicoFlash;
 
 impl FlashOps for PicoFlash {
     unsafe fn erase_sector(&mut self, sector_offset: usize) {
-        // Must disable interrupts and exit XIP before flash operations.
+        let addr = KV_BASE + sector_offset as u32;
         cortex_m::interrupt::free(|_| {
-            let addr = (KV_BASE as usize + sector_offset) as u32;
             rp2040_hal::rom_data::connect_internal_flash();
             rp2040_hal::rom_data::flash_exit_xip();
             rp2040_hal::rom_data::flash_range_erase(addr, 4096, 1 << 16, 0xD8);
@@ -109,8 +114,8 @@ impl FlashOps for PicoFlash {
     }
 
     unsafe fn program_page(&mut self, page_offset: usize, buf: &[u8; 256]) {
+        let addr = KV_BASE + page_offset as u32;
         cortex_m::interrupt::free(|_| {
-            let addr = (KV_BASE as usize + page_offset) as u32;
             rp2040_hal::rom_data::connect_internal_flash();
             rp2040_hal::rom_data::flash_exit_xip();
             rp2040_hal::rom_data::flash_range_program(addr, buf.as_ptr(), 256);
@@ -120,13 +125,15 @@ impl FlashOps for PicoFlash {
     }
 
     fn read(&self, offset: usize, buf: &mut [u8]) {
-        // XIP: flash is memory-mapped at 0x10000000.
+        // Flash is memory-mapped (XIP) at 0x1000_0000
         let base = (0x1000_0000u32 + KV_BASE + offset as u32) as *const u8;
         for (i, b) in buf.iter_mut().enumerate() {
             *b = unsafe { base.add(i).read_volatile() };
         }
     }
 }
+
+// ── HAL ───────────────────────────────────────────────────────────────────
 
 pub struct PicoHal {
     led: PicoPin,
@@ -140,15 +147,22 @@ impl Hal for PicoHal {
     type Timer = PicoTimer;
     type Flash = PicoFlash;
 
-    fn pin(&mut self, _id: u8) -> &mut Self::Pin { &mut self.led }
-    fn uart(&mut self) -> &mut Self::Uart { &mut self.uart }
-    fn timer(&mut self) -> &mut Self::Timer { &mut self.timer }
-    fn flash(&mut self) -> &mut Self::Flash { unimplemented!("use PicoFlash directly") }
+    fn pin(&mut self, _id: u8) -> &mut Self::Pin {
+        &mut self.led
+    }
+    fn uart(&mut self) -> &mut Self::Uart {
+        &mut self.uart
+    }
+    fn timer(&mut self) -> &mut Self::Timer {
+        &mut self.timer
+    }
+    fn flash(&mut self) -> &mut Self::Flash {
+        unimplemented!("use PicoFlash directly")
+    }
 }
 
-// ── Tool functions ────────────────────────────────────────────────────────────
+// ── Tool functions ────────────────────────────────────────────────────────
 
-// LED state — stored in a static to share between sense/act
 static mut LED_STATE: bool = false;
 
 fn sense_led(id: u8, now_ms: u64) -> Observation {
@@ -160,28 +174,31 @@ fn sense_led(id: u8, now_ms: u64) -> Observation {
 }
 
 fn act_led(action: &Action) -> bool {
-    // Actual GPIO toggle happens in the HAL, here we just track state.
-    // In a real impl you'd use a critical-section-guarded global GPIO handle.
     match action.command {
         Command::SetHigh => unsafe { LED_STATE = true },
-        Command::SetLow  => unsafe { LED_STATE = false },
+        Command::SetLow => unsafe { LED_STATE = false },
         _ => return false,
     }
     true
 }
 
 fn sense_noop(id: u8, now_ms: u64) -> Observation {
-    Observation { source: id, timestamp_ms: now_ms, value: Value::None }
+    Observation {
+        source: id,
+        timestamp_ms: now_ms,
+        value: Value::None,
+    }
 }
 
-fn act_noop(_: &Action) -> bool { true }
+fn act_noop(_: &Action) -> bool {
+    true
+}
 
-// ── Entry point ───────────────────────────────────────────────────────────────
+// ── Entry ─────────────────────────────────────────────────────────────────
 
 #[entry]
 fn main() -> ! {
     let mut pac = pac::Peripherals::take().unwrap();
-    let _core = pac::CorePeripherals::take().unwrap();
 
     let mut watchdog = rp_hal::watchdog::Watchdog::new(pac.WATCHDOG);
     let clocks = rp_hal::clocks::init_clocks_and_plls(
@@ -210,9 +227,15 @@ fn main() -> ! {
         pins.gpio0.into_function::<rp_hal::gpio::FunctionUart>(),
         pins.gpio1.into_function::<rp_hal::gpio::FunctionUart>(),
     );
+
     let uart = rp_hal::uart::UartPeripheral::new(pac.UART0, uart_pins, &mut pac.RESETS)
         .enable(
-            UartConfig::new(115_200u32.Hz(), DataBits::Eight, None, StopBits::One),
+            UartConfig::new(
+                fugit::HertzU32::from_raw(115_200),
+                DataBits::Eight,
+                None,
+                StopBits::One,
+            ),
             clocks.peripheral_clock.freq(),
         )
         .unwrap();
@@ -220,20 +243,33 @@ fn main() -> ! {
     let timer = rp_hal::Timer::new(pac.TIMER, &mut pac.RESETS, &clocks);
 
     let hal = PicoHal {
-        led:   PicoPin  { pin: led_pin },
-        uart:  PicoUart (uart),
-        timer: PicoTimer { timer },
+        led: PicoPin(led_pin),
+        uart: PicoUart(uart),
+        timer: PicoTimer(timer),
     };
 
     let mut tools = ToolRegistry::new();
-    tools.register(Tool { id: 1, name: "led",       sense: sense_led,  act: act_led  });
-    tools.register(Tool { id: 2, name: "heartbeat", sense: sense_noop, act: act_noop });
+    tools.register(Tool {
+        id: 1,
+        name: "led",
+        sense: sense_led,
+        act: act_led,
+    });
+    tools.register(Tool {
+        id: 2,
+        name: "heartbeat",
+        sense: sense_noop,
+        act: act_noop,
+    });
 
     let mut engine = RuleEngine::new();
     engine.add(Rule {
         priority: 1,
         condition: Condition::Always,
-        action: Action { target: 2, command: Command::Noop },
+        action: Action {
+            target: 2,
+            command: Command::Noop,
+        },
         cooldown_ms: 1000,
         last_fired_ms: 0,
     });

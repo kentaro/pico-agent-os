@@ -16,10 +16,10 @@ use crate::{
 /// Run the agent forever. Never returns.
 pub fn run<H: Hal>(
     mut hal: H,
-    mut tools: ToolRegistry,
+    tools: ToolRegistry,
     mut engine: RuleEngine,
 ) -> ! {
-    let flash = hal.flash();
+    let _flash = hal.flash();
     // Safety: we take ownership of flash here and pass it to FlashKv.
     // This is sound because Hal::flash() returns &mut which we reborrow.
     // On Mac, the flash is a Vec<u8> owned by the Hal struct.
@@ -77,7 +77,7 @@ pub fn run<H: Hal>(
     }
 }
 
-fn init_kv<H: Hal>(hal: &mut H) -> FlashKv<H::Flash>
+fn init_kv<H: Hal>(_hal: &mut H) -> FlashKv<H::Flash>
 where
     H::Flash: hal::FlashOps,
 {
@@ -92,7 +92,7 @@ where
 /// Primary entry point — accepts an already-initialized KV store.
 pub fn run_with_kv<H: Hal>(
     mut hal: H,
-    mut tools: ToolRegistry,
+    tools: ToolRegistry,
     mut engine: RuleEngine,
     mut kv: FlashKv<H::Flash>,
 ) -> ! {
